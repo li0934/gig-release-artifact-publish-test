@@ -1,0 +1,48 @@
+name: signoff-label-check
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  # why: a skipped job satisfies a required status check, so the job has no if and decides on every event
+  signoff-label-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # why: read-only so fork and Dependabot PRs, whose token cannot write, get the same decision
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+        run: |
+          # why: the payload labels are stale in a delayed run, so read the current ones
+          labels=$(gh api --paginate "repos/$REPO/issues/$PR/labels" --jq '.[].name')
+          if ! printf '%s\n' "$labels" | grep -qxF signoff:approved; then
+            echo '::error::signoff:approved がありません。/gig:signoff で承認してください'
+            exit 1
+          fi
+          label_at=$(gh api --paginate "repos/$REPO/issues/$PR/events" --jq '.[] | select(.event == "labeled" and .label.name == "signoff:approved") | .created_at' | sort | tail -n 1)
+          base_at=$(gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F pr="$PR" -f query="query(\$owner: String!, \$name: String!, \$pr: Int!) { repository(owner: \$owner, name: \$name) { pullRequest(number: \$pr) { timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { nodes { ... on BaseRefChangedEvent { createdAt } } } } } }" --jq '.data.repository.pullRequest.timelineItems.nodes[].createdAt')
+          # why: a re-run keeps its payload, so the labeled run too needs the label to be newer than the last base change
+          if [[ -z "$base_at" || "$label_at" > "$base_at" ]]; then
+            # why: this event put the label on the payload head, and a head ref whose activity is unreadable (private fork) must still pass here
+            if [[ "$ACTION" == labeled && "$EVENT_LABEL" == signoff:approved ]]; then exit 0; fi
+            # why: a push by github.token starts no run and another PR can run on the same SHA, so the head ref's last activity tells when the head arrived; a ref that has moved on gives nothing
+            head_at=$(gh api -X GET "repos/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 --jq '.[] | select(.after == env.HEAD_SHA) | .timestamp')
+            # why: an empty timestamp means the API gave nothing to compare, so fail closed
+            if [[ -n "$label_at" && -n "$head_at" && "$label_at" > "$head_at" ]]; then exit 0; fi
+          fi
+          echo '::error::signoff:approved が push か base 変更より前に付いています。/gig:signoff で付け直してください'
+          exit 1

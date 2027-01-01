@@ -1,0 +1,172 @@
+# why: Conventional Commits を release-please が解析し、semver bump + CHANGELOG 更新の release PR を作る。release PR の merge で vX.Y.Z tag と GitHub Release が作られる
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # why: GITHUB_TOKEN が作った release PR では pull_request workflow が起動せず required check が揃わない。workflow_dispatch は GITHUB_TOKEN でも起動できるため、release PR の branch に対して pull_request で起動する各 workflow を走らせる。1 件の失敗で残りの dispatch を止めない
+      - if: steps.release.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
+        run: |
+          failed=0
+          gh workflow run security.yml --ref "$HEAD" || failed=1
+          exit "$failed"
+
+  publish-check:
+    needs: release-please
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # why: draft の release は contents: write の token でないと読めない。この job は repo の code を実行しない
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
+      draft: ${{ steps.draft.outputs.draft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # why: release-please の出力ではなく今の版の release が draft かで決め、失敗した tag を再実行や次の push でやり直す
+      - id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(jq -r '."."' .release-please-manifest.json)
+          case "$version" in *[!0-9A-Za-z.+-]*|''|null) echo "::error::版が不正です: $version"; exit 1 ;; esac
+          tag="v$version"
+          # why: tag だけあって release の無い版は失敗にしない。draft も返る一覧で読めば、通信エラーは非 0、release が無ければ空になり、両者を分けられる
+          out=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$tag\") | if .draft then \"true\" elif ((.body // \"\") | contains(\"<!-- gig-publish-artifacts -->\")) then \"unfixed\" else \"false\" end")
+          # why: 同じ tag の draft が別にあっても、gh release view と同じく公開済みの release で決める
+          case "$out" in *unfixed*) out=unfixed ;; *false*) out=false ;; *true*) out=true ;; *) out=false ;; esac
+          # why: 公開済みでも本文に公開 script の印があって固定されていない release は、公開の途中で止まったものなので draft と同じくやり直す。印の無い release は他の手段で公開したものなので触らない
+          if [ "$out" = unfixed ]; then
+            immutable=$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq .immutable)
+            if [ "$immutable" = true ]; then out=false; else out=true; fi
+          fi
+          printf 'tag=%s\ndraft=%s\n' "$tag" "$out" >> "$GITHUB_OUTPUT"
+
+  build-artifacts:
+    needs: publish-check
+    if: needs.publish-check.outputs.draft == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # why: build は repo の任意の code を動かすので、書き込める token を使う job と runner を分ける
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.publish-check.outputs.tag }}
+          persist-credentials: false
+      # why: 既定の shell には pipefail が無く、pipe の途中で失敗した build の欠けた成果物が公開される
+      - shell: bash
+        run: |
+          sh build.sh
+      # why: 隠しファイルも渡して公開 script の検査で止め、全 job の再実行では前の成果物を置き換える
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gig-artifacts
+          path: 'dist'
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+
+  publish-artifacts:
+    needs: [publish-check, build-artifacts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # why: 同じ tag の run が互いの asset を消すと、欠けた release が公開されて固定される。group を tag ごとにし、別の版を待つ run を cancel させない
+    concurrency:
+      group: gig-publish-artifacts-${{ needs.publish-check.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      # why: 待つ間に同じ tag の先の run が公開を終えていれば、何もせず成功で終わる
+      - id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish-check.outputs.tag }}
+        run: |
+          out=$(gh release view "$TAG" --json isDraft,body --jq 'if .isDraft then "true" elif ((.body // "") | contains("<!-- gig-publish-artifacts -->")) then "unfixed" else "false" end')
+          # why: 公開済みでも本文に公開 script の印があって固定されていない release は、公開の途中で止まったものなので draft と同じくやり直す。印の無い release は他の手段で公開したものなので触らない
+          if [ "$out" = unfixed ]; then
+            immutable=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .immutable)
+            if [ "$immutable" = true ]; then out=false; else out=true; fi
+          fi
+          echo "draft=$out" >> "$GITHUB_OUTPUT"
+      # why: tag の commit ではなく default branch の script を使い、script を直せば既にある draft も公開できるようにする
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.recheck.outputs.draft == 'true'
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      # why: manifest に書く commit を tag から読むための checkout で、中の code は実行しない
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.recheck.outputs.draft == 'true'
+        with:
+          ref: refs/tags/${{ needs.publish-check.outputs.tag }}
+          path: gig-release-tag
+          persist-credentials: false
+      # why: 成果物は workspace の外に置き、code として実行しない
+      - if: steps.recheck.outputs.draft == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh run download "$GITHUB_RUN_ID" --name gig-artifacts --dir "$RUNNER_TEMP/gig-artifacts"
+      - if: steps.recheck.outputs.draft == 'true'
+        working-directory: gig-release-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish-check.outputs.tag }}
+        run: node "$GITHUB_WORKSPACE/.github/scripts/gig-publish-artifacts.cjs" "$TAG" "$RUNNER_TEMP/gig-artifacts"
+
+  notify-failure:
+    needs: [release-please, publish-check, build-artifacts, publish-artifacts]
+    # why: both workflows push only on the default branch, so schedule / push leaves out PR and workflow_dispatch runs, whose failures show on the PR
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') && (github.event_name == 'schedule' || github.event_name == 'push') }}
+    # why: overlapping failed runs would each find no open issue and create one, so they take turns
+    concurrency:
+      group: notify-failure-${{ github.workflow }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: 'CI failure: release'
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # why: the search API indexes new issues late, so list open issues and match the title exactly
+          nums=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number')
+          num=${nums%%$'\n'*}
+          body="run: $RUN_URL"$'\n'"event: $EVENT"
+          if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; else gh issue create --title "$TITLE" --body "$body"; fi
