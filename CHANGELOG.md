@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/li0934/gig-release-artifact-publish-test/compare/v0.2.0...v0.3.0) (2027-01-01)
+
+
+### Features
+
+* release without immutability ([#7](https://github.com/li0934/gig-release-artifact-publish-test/issues/7)) ([12ebde0](https://github.com/li0934/gig-release-artifact-publish-test/commit/12ebde058fab5277fa38d94da7966a855f5cda6b))
+
 ## [0.2.0](https://github.com/li0934/gig-release-artifact-publish-test/compare/v0.1.0...v0.2.0) (2027-01-01)
 
 
