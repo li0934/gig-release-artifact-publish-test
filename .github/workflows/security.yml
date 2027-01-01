@@ -1,0 +1,129 @@
+# why: Secret Scanning の push protection はファイルで表現できないため、リポジトリ設定で有効化する。
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # why: GITHUB_TOKEN が作った release PR では pull_request が起動しないため、release.yml から dispatch する
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan-move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      plan_move_only: ${{ steps.plan-move.outputs.plan_move_only }}
+    steps:
+      # why: gig:ci-setup が管理する plan-move 判定 step の始まり。/gig:ci-setup が終わりまでを固定内容と比べるので手で編集しない
+      - id: plan-move
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # why: skip only one content-identical active→completed plan.md rename commit on a head where every run of this workflow succeeded after the last update of the base branch and the last base change of the PR, and one of them lists this PR; any other push or an API error runs every job
+          out=false
+          if [ "$EVENT_NAME" = pull_request ] && [ "$ACTION" = synchronize ] && gh api "repos/$REPO/compare/$BEFORE...$AFTER" > "$RUNNER_TEMP/plan-move-compare.json" && gh api "repos/$REPO/actions/runs?head_sha=$BEFORE&event=pull_request&per_page=100" > "$RUNNER_TEMP/plan-move-runs.json" && gh api -X GET "repos/$REPO/activity" -f ref="refs/heads/$BASE_REF" -F per_page=1 > "$RUNNER_TEMP/plan-move-activity.json" && gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F pr="$PR_NUMBER" -f query="query(\$owner: String!, \$name: String!, \$pr: Int!) { repository(owner: \$owner, name: \$name) { pullRequest(number: \$pr) { timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT], last: 1) { nodes { ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt } } } } } }" > "$RUNNER_TEMP/plan-move-base-change.json"; then
+            # why: bash 3.2 cannot parse a quoted heredoc inside $(), so the result goes through a file
+            if node - > "$RUNNER_TEMP/plan-move-result" <<'EOF'
+          const fs = require('node:fs');
+          const { REPO, WORKFLOW_REF, BEFORE, PR_NUMBER, RUNNER_TEMP } = process.env;
+          const read = (f) => JSON.parse(fs.readFileSync(`${RUNNER_TEMP}/${f}`, 'utf8'));
+          const base = (p) => p.slice(p.lastIndexOf('/') + 1);
+          const c = read('plan-move-compare.json');
+          const runs = read('plan-move-runs.json').workflow_runs;
+          const act = read('plan-move-activity.json');
+          const baseAt = Array.isArray(act) && act[0] ? Date.parse(act[0].timestamp) : NaN;
+          const changes = read('plan-move-base-change.json').data.repository.pullRequest.timelineItems.nodes;
+          const retargetAt = changes.length ? Date.parse(changes[0].createdAt) : -Infinity;
+          // why: the merge commit a run checks is made shortly before the run is created, so a base that moved within 5 minutes before a run counts as unchecked
+          const freshFrom = Math.max(baseAt, retargetAt) + 300000;
+          const wf = WORKFLOW_REF.startsWith(`${REPO}/`) ? WORKFLOW_REF.slice(REPO.length + 1, WORKFLOW_REF.indexOf('@')) : null;
+          const f = c.files.length === 1 ? c.files[0] : null;
+          const moved =
+            c.status === 'ahead' &&
+            c.ahead_by === 1 &&
+            f !== null &&
+            f.status === 'renamed' &&
+            f.changes === 0 &&
+            /^\.claude\/gig\/active\/[^/]+\.plan\.md$/.test(f.previous_filename) &&
+            f.filename.startsWith('.claude/gig/completed/') &&
+            base(f.filename) === base(f.previous_filename);
+          const at = runs.filter((r) => r.path === wf && r.head_sha === BEFORE);
+          // why: pull_requests of a run can list a PR that did not trigger it, so a failed run of any PR on this head blocks the skip
+          const mine = at.some((r) => r.pull_requests.some((p) => String(p.number) === PR_NUMBER));
+          // why: a run checked the merge with the base of its time, so a base branch updated or a PR retargeted since then (or an unknown time, NaN) runs every job
+          if (moved && mine && at.every((r) => r.conclusion === 'success' && freshFrom < Date.parse(r.created_at))) console.log('true');
+          EOF
+            then
+              if [ "$(cat "$RUNNER_TEMP/plan-move-result")" = true ]; then out=true; fi
+            fi
+          fi
+          echo "plan_move_only=$out" >> "$GITHUB_OUTPUT"
+      # why: gig:ci-setup が管理する plan-move 判定 step の終わり
+
+  security-gitleaks:
+    needs: plan-move
+    if: ${{ !cancelled() && needs.plan-move.outputs.plan_move_only != 'true' && (github.event_name != 'schedule') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: curl -sSfL --retry 3 --retry-all-errors -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz && echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c - && tar xzf gitleaks.tar.gz gitleaks
+      - env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          # why: a dispatched branch has no before, so scan only commits not on the default branch; on push a first push (all-zero before) or force-push leaves before missing, so scan all history of SHA
+          if [ "$EVENT_NAME" = pull_request ]; then BASE="$BASE_SHA"; RANGE="$PR_RANGE"; elif [ "$EVENT_NAME" = workflow_dispatch ]; then BASE="origin/$DEFAULT_BRANCH"; RANGE="$BASE..$SHA"; elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then RANGE="$BEFORE..$SHA"; else RANGE="$SHA"; fi
+          # why: a PR-added .gitleaks.toml or inline gitleaks:allow would skip human review; exclusions go through .gitleaksignore only
+          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks.toml"
+          # why: gitleaks always reads .gitleaksignore from the source dir, so a PR or dispatched branch could add its own exclusions; only push to main keeps its own reviewed copy
+          if [ "$EVENT_NAME" != push ]; then rm -rf .gitleaksignore && { git show "$BASE:.gitleaksignore" > .gitleaksignore 2>/dev/null || true; }; fi
+          ./gitleaks git --redact --verbose --exit-code 1 --config "$RUNNER_TEMP/gitleaks.toml" --ignore-gitleaks-allow --log-opts="$RANGE" .
+
+  notify-failure:
+    needs: [plan-move, security-gitleaks]
+    # why: both workflows push only on the default branch, so schedule / push leaves out PR and workflow_dispatch runs, whose failures show on the PR
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') && (github.event_name == 'schedule' || github.event_name == 'push') }}
+    # why: overlapping failed runs would each find no open issue and create one, so they take turns
+    concurrency:
+      group: notify-failure-${{ github.workflow }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: 'CI failure: security'
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # why: the search API indexes new issues late, so list open issues and match the title exactly
+          nums=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number')
+          num=${nums%%$'\n'*}
+          body="run: $RUN_URL"$'\n'"event: $EVENT"
+          if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; else gh issue create --title "$TITLE" --body "$body"; fi
